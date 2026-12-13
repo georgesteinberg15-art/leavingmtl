@@ -1,5 +1,6 @@
-// Makes the nightly Instagram video: draws the site's 3–8pm (15 h – 20 h) replay frame by frame in a headless
-// browser (live recording drops frames on machines without a graphics card), gets the
+// Makes the nightly Instagram video: draws the 3–8pm (15 h – 20 h) replay frame by frame in a headless
+// browser, in the outdoor-rink look (patinoire.js), or the plain map card (app.js) if that can't be made
+// (live recording drops frames on machines without a graphics card), gets the
 // voiceover from ElevenLabs, and encodes both with ffmpeg.
 //
 //   node scripts/nightly.mjs --date 2026-10-20 --out _site/tonight
@@ -14,9 +15,9 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { extname, join, resolve } from 'node:path';
 import { eventsFor } from './events.mjs';
+import { speak, VOICE_LEAD } from './voice.mjs';
 
-const VOICE_ID = process.env.VOICE_ID || '93nuHbke4dTER9x2pDwE'; // Adam, warm and friendly (Québec French)
-const VOICE_LEAD = 0.4, VOICE_TAIL = 0.8; // seconds of quiet before / after the voice
+const VOICE_TAIL = 0.8; // seconds of quiet after the voice (old look)
 const FPS = 30, BATCH = 15;
 
 const arg = (name, dflt) => {
@@ -53,11 +54,18 @@ const browser = await chromium.launch({
   args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
 });
 const name = `leavingmtl-${date}.mp4`;
-let info, voicePath = null;
+let info, voicePath = null, words = [], look = 'card';
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.on('console', (m) => m.type() === 'error' && log('page error:', m.text()));
-  await page.goto(`http://127.0.0.1:${port}/?date=${date}&data=local`);
+  // The map library comes from a CDN that occasionally drops a request: reload if it's missing.
+  for (let i = 1; ; i++) {
+    await page.goto(`http://127.0.0.1:${port}/?date=${date}&data=local`);
+    if (await page.evaluate(() => !!window.maplibregl)) break;
+    if (i === 4) throw new Error('the map library would not load');
+    console.log('map library missing, reloading');
+    await page.waitForTimeout(5000 * i);
+  }
   await page.waitForFunction(() => window.leavingReady === true, null, { timeout: 120_000 });
   const city = await eventsFor(date);
   log('events:', city.events.map((e) => e.caption).join('; ') || 'none', '· weather:', city.weather || 'dry');
@@ -76,21 +84,14 @@ try {
 
   // --- voiceover ---
   if (process.env.ELEVENLABS_API_KEY) {
-    const r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${VOICE_ID}?output_format=mp3_44100_128`, {
-      method: 'POST',
-      headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: info.script,
-        model_id: 'eleven_multilingual_v2',
-        voice_settings: { stability: 0.45, similarity_boost: 0.8, style: 0.3, use_speaker_boost: true },
-      }),
-    });
-    if (r.ok) {
+    try {
+      const v = await speak(info.script, process.env.ELEVENLABS_API_KEY);
+      words = v.words;
+      await writeFile(join(outDir, 'voice.mp3'), v.mp3);
       voicePath = join(outDir, 'voice.mp3');
-      await writeFile(voicePath, Buffer.from(await r.arrayBuffer()));
-      log('voice ok');
-    } else {
-      log('voice failed, making a silent video:', r.status, (await r.text()).slice(0, 200));
+      log(`voice ok, ${words.length} words timed`);
+    } catch (e) {
+      log('voice failed, making a silent video:', e.message);
     }
   } else {
     log('no ELEVENLABS_API_KEY, making a silent video');
@@ -98,9 +99,26 @@ try {
 
   // --- draw every frame and encode ---
   log('drawing maps');
-  const animMs = await page.evaluate(async () => { window.__vid = await prepareVideo(); return window.__vid.totalMs; });
-  const total = Math.max(animMs / 1000, voicePath ? VOICE_LEAD + duration(voicePath) + VOICE_TAIL : 0);
-  const speed = animMs / (total * 1000); // < 1 slows the replay to the narrator's pace
+  let total, speed = 1; // seconds of video; replay seconds per video second
+  if (voicePath && words.length) {
+    try {
+      await page.addScriptTag({ path: join(siteDir, 'patinoire.js') });
+      total = await page.evaluate(async (a) => {
+        const v = await prepareRinkVideo(a);
+        v.drawAt(0); v.drawAt(v.total / 2); v.drawAt(v.total); // any drawing error shows up here
+        window.__vid = { canvas: v.canvas, drawAt: (ms) => v.drawAt(ms / 1000) };
+        return v.total;
+      }, { words, voiceEnd: words.at(-1).end });
+      look = 'patinoire';
+    } catch (e) {
+      log('::warning::rink look failed, using the plain map card:', e.message);
+    }
+  }
+  if (look === 'card') {
+    const animMs = await page.evaluate(async () => { window.__vid = await prepareVideo(); return window.__vid.totalMs; });
+    total = Math.max(animMs / 1000, voicePath ? VOICE_LEAD + duration(voicePath) + VOICE_TAIL : 0);
+    speed = animMs / (total * 1000); // < 1 slows the replay to the narrator's pace
+  }
   const nFrames = Math.round(total * FPS);
 
   const args = ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(FPS), '-c:v', 'mjpeg', '-i', '-'];
@@ -110,7 +128,7 @@ try {
   const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
   const ffDone = new Promise((res, rej) => ff.on('close', (c) => (c === 0 ? res() : rej(new Error(`ffmpeg exit ${c}`)))));
 
-  log(`encoding ${nFrames} frames (${total.toFixed(1)}s)`);
+  log(`look: ${look}; encoding ${nFrames} frames (${total.toFixed(1)}s)`);
   for (let start = 0; start < nFrames; start += BATCH) {
     const jpgs = await page.evaluate(({ start, n, speed, fps }) => {
       const out = [];
@@ -133,6 +151,6 @@ try {
 }
 
 await writeFile(join(outDir, 'meta.json'), JSON.stringify({
-  date, dayName: info.dayName, video: name, voiced: !!voicePath, made: new Date().toISOString(),
+  date, dayName: info.dayName, video: name, look, voiced: !!voicePath, made: new Date().toISOString(),
 }, null, 2));
 log('done');
