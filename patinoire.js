@@ -1,4 +1,5 @@
-// The outdoor-rink look for the nightly video (1080 x 1920). Loaded after app.js by
+// The outdoor-rink look for the nightly video (1080 x 1920). It opens on the night's worst road at
+// its worst moment, with the delay in big type, then an ice resurfacer wipes to the 15 h–20 h replay. Loaded after app.js by
 // scripts/nightly.mjs; uses its data (state, CROSSINGS, crossingAt, buildBulletin…).
 //
 //   const vid = await prepareRinkVideo({ words, voiceEnd });  vid.drawAt(seconds)
@@ -231,6 +232,15 @@ function pathMid(pts) {
   return pts[pts.length - 1];
 }
 
+// Worst delay on another evening (for "vendredi dernier : +9 min"), or null if that day isn't saved.
+async function worstOn(date) {
+  const day = await fetchDay(date).catch(() => null);
+  if (!day) return null;
+  const keep = { links: state.links, baseline: state.baseline, history: state.history, firstSlot: state.firstSlot, nowSlot: state.nowSlot, lastReading: state.lastReading };
+  try { useDay(day); return Math.max(0, ...CROSSINGS.map((c) => peakOf(c, EVENING[0], EVENING[1])?.delay || 0)); }
+  finally { Object.assign(state, keep); }
+}
+
 // ---------- the video ----------
 async function prepareRinkVideo({ words, voiceEnd }) {
   if (!document.getElementById('rinkFont')) {
@@ -246,7 +256,8 @@ async function prepareRinkVideo({ words, voiceEnd }) {
   const month = +state.today.slice(5, 7), snow = [12, 1, 2, 3].includes(month) || window.CITY_EVENTS?.weather === 'neige' ? makeSnow(window.CITY_EVENTS?.weather === 'neige') : () => {};
   const festive = month === 12;
 
-  const ground = snowGround(), opening = centreIce(weekday.toUpperCase(), dateText), machine = resurfacer(), ice = await iceMap();
+  const ground = snowGround(), machine = resurfacer(), ice = await iceMap(), lastWeek = await worstOn(shiftDate(state.today, -7));
+  const quiet = !worst || worst.peak.delay < 180;
   const roadById = new Map(ice.roads.map((r) => [r.id, r]));
   const spot = new Map(CROSSINGS.map((c) => [c.id, pathMid(roadById.get(c.links[c.links.length - 1])?.pts || [[RINK.w / 2, RINK.h / 2]])]));
   const ratioAt = (id, s) => { const v = linkAt(id, s); return v ? v.ratio : null; };
@@ -309,16 +320,20 @@ async function prepareRinkVideo({ words, voiceEnd }) {
 
   // clock: 15 h as the ice is cleaned, 20 h by the end card; if the worst moment came early
   // enough, it slows down there while that road is described
-  const firstSeen = mentions[0] ? mentions[0].t + 0.9 : 0, w0 = worst.peak.slot, keys = [[openEnd, from], [endStart, last]];
-  if (firstSeen && w0 > from && w0 < lerp(from, last, 0.5)) keys.splice(1, 0, [firstSeen, w0], [Math.min(firstSeen + 2, endStart - 1), w0 + 0.6]);
+  const keys = [[openEnd - 0.1, from], [endStart, last]];
   const slotAt = (t) => { for (let i = 1; i < keys.length; i++) if (t <= keys[i][0]) return lerp(keys[i - 1][1], keys[i][1], clamp01((t - keys[i - 1][0]) / (keys[i][0] - keys[i - 1][0]))); return last; };
 
-  const home = { x: RINK.w / 2, y: RINK.h / 2, z: 1 }, cams = [{ t: 0, ...home }];
-  for (const m of mentions) { const [x, y] = spot.get(m.r.c.id); cams.push({ t: m.t - 0.25, x, y, z: 1.7 }); }
+  // the replay stays close enough that the roads fill the rink: centred on the bridges around the
+  // island's east half, where most of the ways off are; the far-west ones come in when named
+  const middle = ['champlain', 'jacques-cartier', 'victoria', 'lafontaine', 'pie-ix', 'a25', 'a15', 'a19'].map((id) => spot.get(id)).filter(Boolean);
+  const home = { x: middle.reduce((a, p) => a + p[0], 0) / middle.length, y: middle.reduce((a, p) => a + p[1], 0) / middle.length, z: 1.4 }, cams = [{ t: 0, ...home }];
+  const hookCam = { ...spot.get(worst.c.id), z: 2.6 };
+  [hookCam.x, hookCam.y] = spot.get(worst.c.id);
+  for (const m of mentions) { const [x, y] = spot.get(m.r.c.id); cams.push({ t: m.t - 0.25, x, y, z: 2.1 }); }
   if (mentions.length) cams.push({ t: mentions.at(-1).end - 0.1, ...home });
-  const camAt = (t) => {
-    let c = cams[0];
-    for (let i = 1; i < cams.length; i++) { const k = ease((t - cams[i].t) / 1.05); if (k <= 0) break; c = { x: lerp(c.x, cams[i].x, k), y: lerp(c.y, cams[i].y, k), z: lerp(c.z, cams[i].z, k) }; }
+  const camAt = (t, hook) => {
+    let c = hook ? { ...hookCam, z: lerp(2.3, 2.9, ease(t / Math.max(1, openEnd))) } : cams[0]; // slow push-in on the worst road
+    for (let i = 1; !hook && i < cams.length; i++) { const k = ease((t - cams[i].t) / 1.05); if (k <= 0) break; c = { x: lerp(c.x, cams[i].x, k), y: lerp(c.y, cams[i].y, k), z: lerp(c.z, cams[i].z, k) }; }
     const hw = RINK.w / 2 / c.z, hh = RINK.h / 2 / c.z;
     return { z: c.z, x: Math.max(hw, Math.min(RINK.w - hw, c.x)), y: Math.max(hh, Math.min(RINK.h - hh, c.y)) };
   };
@@ -326,24 +341,20 @@ async function prepareRinkVideo({ words, voiceEnd }) {
 
   const cv = newCanvas(SW, SH), g = cv.getContext('2d');
 
-  function drawOpening(t) {
-    const z = lerp(1.12, 1, ease(t / Math.max(1, openEnd)));
-    g.save(); g.translate(SW / 2, 900); g.scale(z, z); g.translate(-SW / 2, -900); g.drawImage(opening, 0, 0); g.restore();
-  }
-  function drawRink(t, slot) {
-    const { x, y, w, h, r } = RINK, i = Math.floor(slot), f = slot - i, cam = camAt(t);
+  function drawRink(t, slot, hook) {
+    const { x, y, w, h, r } = RINK, i = Math.floor(slot), f = slot - i, cam = camAt(t, hook);
     // boards: white dasher, blue cap rail, yellow kick plate
     const ring = (o, col) => { g.fillStyle = col; g.beginPath(); g.roundRect(x - o, y - o, w + o * 2, h + o * 2, r + o); g.fill(); };
     shadowed(g, 46, 20, 0.6, () => ring(34, '#1d4f9c')); ring(26, '#f7fafd'); ring(8, '#f5c433');
     g.save(); g.beginPath(); g.roundRect(x, y, w, h, r); g.clip();
     const at = ([px, py]) => [x + w / 2 + (px - cam.x) * cam.z, y + h / 2 + (py - cam.y) * cam.z], [ox, oy] = at([0, 0]);
     g.drawImage(ice.img, ox, oy, w * cam.z, h * cam.z);
-    const named = mentions.filter((m) => t >= m.t - 0.1 && t < m.end).at(-1);
+    const named = hook ? { r: worst, t: -1, end: 1e9, hook } : mentions.filter((m) => t >= m.t - 0.1 && t < m.end).at(-1);
     const focus = named ? ease((t - named.t + 0.1) / 0.5) * ease((named.end - t) / 0.3) : 0, focusLinks = new Set(named?.r.c.links);
     for (const p of ice.places) { const [px, py] = at(p.p); g.save(); g.translate(px, py); g.rotate((p.rot * Math.PI) / 180); g.font = font(27, 700); g.letterSpacing = '4px'; g.textAlign = 'center'; g.fillStyle = 'rgba(42,74,122,.62)'; g.fillText(p.n, 0, 0); g.restore(); }
     g.lineCap = 'round'; g.lineJoin = 'round';
     const stroke = (rd, width, color) => { g.lineWidth = width; g.strokeStyle = color; g.beginPath(); rd.pts.forEach((p, k) => { const q = at(p); k ? g.lineTo(...q) : g.moveTo(...q); }); g.stroke(); };
-    const grow = lerp(1, 1.3, (cam.z - 1) / 0.7);
+    const grow = lerp(1, 1.5, (cam.z - 1) / 1.6);
     // a named road shows the colour it had at the peak its sign describes
     const colorNow = (id) => {
       const s0 = focusLinks.has(id) ? named.r.peak.slot : i, s1 = focusLinks.has(id) ? s0 : Math.min(last, i + 1), a = trafficHex(ratioAt(id, s0)), z = trafficHex(ratioAt(id, s1));
@@ -351,11 +362,14 @@ async function prepareRinkVideo({ words, voiceEnd }) {
     };
     for (const rd of [...ice.roads].sort((a, z) => focusLinks.has(a.id) - focusLinks.has(z.id))) {
       if (ratioAt(rd.id, i) == null) continue;
-      if (focusLinks.has(rd.id)) { g.globalAlpha = 0.6 * focus * (0.75 + 0.25 * Math.sin(t * 6)); stroke(rd, 12 * grow + 28, '#ffd95e'); g.globalAlpha = 1; }
-      stroke(rd, 12 * grow + 6, '#fff'); stroke(rd, 12 * grow, colorNow(rd.id));
+      if (focusLinks.has(rd.id)) { g.globalAlpha = 0.6 * focus * (0.75 + 0.25 * Math.sin(t * 6)); stroke(rd, 15 * grow + 30, '#ffd95e'); g.globalAlpha = 1; }
+      // raised like a ribbon on the ice: a soft shadow under it, a white rim, the colour on top
+      g.save(); g.translate(0, 7 * grow); stroke(rd, 15 * grow + 10, 'rgba(18,41,79,.3)'); g.restore();
+      stroke(rd, 15 * grow + 7, '#fff'); stroke(rd, 15 * grow, colorNow(rd.id));
     }
     for (const c of CROSSINGS) if (named?.r.c !== c) puck(g, c.id, ...at(spot.get(c.id)), 21 * lerp(1, 1.12, cam.z - 1));
-    if (named) {
+    if (named?.hook) puck(g, named.r.c.id, ...at(spot.get(named.r.c.id)), 34);
+    else if (named) {
       const c = named.r.c, [px, py] = at(spot.get(c.id)); puck(g, c.id, px, py, 29);
       g.font = font(46, 700); const tw = Math.max(g.measureText(c.name).width, 250) + 138, th = 130;
       const left = Math.max(x + 26, Math.min(x + w - tw - 26, px - tw / 2)), top = named.above ? py - th - 58 : py + 58;
@@ -395,8 +409,14 @@ async function prepareRinkVideo({ words, voiceEnd }) {
     g.fillStyle = MUTED; g.font = font(36, 700); g.fillText('SORTIES', x + 520, y + 92); g.fillText('LENTES', x + 520, y + 132);
     digits(g, n, x + 660, y + 50, 62, 96, AMBER);
     g.fillStyle = LIT; g.font = font(50, 700); g.fillText(`sur ${CROSSINGS.length}`, x + 834, y + 130);
-    const k = clamp01((slot - from) / (to - from)), N = 41; // a row of lamps from 15 h to 20 h
-    for (let i = 0; i < N; i++) { const on = i / (N - 1) <= k + 0.001; g.fillStyle = on ? AMBER : '#33363e'; g.shadowColor = AMBER; g.shadowBlur = on ? 10 : 0; g.beginPath(); g.arc(x + 54 + (i * (w - 108)) / (N - 1), y + 192, i % 8 ? 5 : 8, 0, 7); g.fill(); } g.shadowBlur = 0;
+    // the evening as a strip, 15 h to 20 h, coloured by how many ways off were slow
+    const n0 = to - from, sw = (w - 108) / n0;
+    for (let s = from; s < to; s++) {
+      const k = slowCount(s), on = s <= slot;
+      g.fillStyle = !on ? '#2a2d35' : k === 0 ? TRAFFIC.g : k <= 2 ? TRAFFIC.y : k <= 4 ? TRAFFIC.r : '#c01a35';
+      g.fillRect(x + 54 + (s - from) * sw, y + 178, sw - 2, 26);
+    }
+    g.fillStyle = LIT; g.fillRect(x + 54 + clamp01((slot - from) / n0) * (w - 108) - 2, y + 170, 4, 42);
   }
   function drawEndCard(t) {
     const k = (t - endStart) / 0.75; if (k <= 0) return;
@@ -423,15 +443,38 @@ async function prepareRinkVideo({ words, voiceEnd }) {
     lamps(g, x, y, w, h);
   }
 
+  // the first thing anyone sees: the night's worst delay, big
+  function drawHook(t) {
+    const x = 40, y = 158, w = 1000, h = 326;
+    board(g, x, y, w, h);
+    g.fillStyle = AMBER; g.font = font(44, 700); g.letterSpacing = '3px';
+    g.fillText(quiet ? `${weekday.toUpperCase()} SOIR` : `PIRE SORTIE · ${weekday.toUpperCase()} SOIR`, x + 50, y + 74); g.textAlign = 'right'; g.fillText(HANDLE, x + w - 50, y + 74); g.textAlign = 'left'; g.letterSpacing = '0px';
+    const big = quiet ? 'FLUIDE' : fmtDelay(worst.peak.delay).replace(' min', '');
+    g.font = font(236, 800); g.fillStyle = SEG; g.shadowColor = SEG; g.shadowBlur = 26 + 8 * Math.sin(t * 5);
+    g.fillText(big, x + 40, y + 280); g.shadowBlur = 0;
+    const bx = x + 70 + g.measureText(big).width;
+    if (!quiet) { g.font = font(64, 800); g.fillText('MIN', bx - 14, y + 280); }
+    const tx = quiet ? bx : bx + 120;
+    let s = 60; do g.font = font(s--, 700); while (g.measureText(worst.c.name).width > x + w - 50 - tx && s > 34);
+    g.fillStyle = LIT; g.fillText(quiet ? `max ${fmtDelay(worst.peak.delay)}` : worst.c.name, tx, y + 170);
+    g.fillStyle = MUTED; g.font = font(46, 600); g.fillText(quiet ? 'pour quitter l’île' : `à ${fmtTime(worst.peak.slot * SLOT_MIN)}`, tx, y + 228);
+    if (lastWeek != null) { g.fillStyle = MUTED; g.font = font(36, 600); g.fillText(`${weekday[0].toUpperCase() + weekday.slice(1)} dernier : ${fmtDelay(lastWeek)}`, tx, y + 282); }
+    lamps(g, x, y, w, h);
+  }
+  function scene(t, hook) {
+    const slot = hook ? worst.peak.slot : slotAt(t);
+    g.drawImage(ground, 0, 0); drawRink(t, slot, hook); snow(g, t); drawClock(slot);
+    if (hook) drawHook(t); else { drawEndCard(t); drawCaption(t); }
+    if (festive) stringLights(g, t);
+  }
+
   function drawAt(t) {
     g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.letterSpacing = '0px'; g.shadowBlur = 0;
-    const p = (t - (openEnd - 0.95)) / 1.5, rear = lerp(SH + RESURF_H, -40, clamp01(p)); // everything below the squeegee is the new scene
-    if (rear > 0) { drawOpening(t); snow(g, t); }
+    const p = (t - (openEnd - 0.55)) / 1.0, rear = lerp(SH + RESURF_H, -40, clamp01(p)); // everything below the squeegee is the replay
+    if (rear > 0) scene(t, true);
     if (rear < SH) {
       g.save(); g.beginPath(); g.rect(0, Math.max(0, rear), SW, SH); g.clip();
-      const slot = slotAt(t);
-      g.drawImage(ground, 0, 0); drawRink(t, slot); snow(g, t); drawClock(slot); drawEndCard(t); drawCaption(t);
-      if (festive) stringLights(g, t);
+      scene(t, false);
       if (p < 1) { const s = g.createLinearGradient(0, rear, 0, rear + 420); s.addColorStop(0, 'rgba(255,255,255,.85)'); s.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = s; g.fillRect(0, rear, SW, 420); }
       g.restore();
     }

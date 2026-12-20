@@ -368,14 +368,15 @@ function spokenScript() {
   };
   const rows = b.rows || [];
   const nod = eventNod(rows);
-  const out = [`Quitter Montréal, ce ${weekday} soir.`];
+  const out = [];
   if (!rows.length || mins(rows[0].peak.delay) < 3) {
     const n = Math.max(1, mins(rows[0]?.peak.delay || 0));
-    out.push(`Une soirée tranquille : jamais plus ${n === 1 ? "d'une minute" : `de ${n} minutes`} de retard pour quitter l'île.`);
+    out.push(`Ce ${weekday} soir, une soirée tranquille : jamais plus ${n === 1 ? "d'une minute" : `de ${n} minutes`} de retard pour quitter l'île.`);
     if (nod?.spoken) out.push(nod.spoken);
   } else {
     const [w, ...rest] = rows;
-    out.push(`La pire sortie : ${w.c.say}, avec ${mins(w.peak.delay)} minutes de plus vers ${when(w.peak.slot)}.`);
+    // the news first: it's what keeps people watching past the first second
+    out.push(`Ce ${weekday} soir, la pire sortie : ${w.c.say}, ${mins(w.peak.delay)} minutes de plus vers ${when(w.peak.slot)}.`);
     if (nod?.rain) out.push(nod.rain.spoken);
     if (nod?.onWorst && nod.spoken) out.push(nod.spoken);
     const rough = rest.filter((r) => mins(r.peak.delay) >= 3).slice(0, 2);
